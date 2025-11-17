@@ -96,3 +96,152 @@
 # {'type': 'cm_matrix', 'dataset': 'train', 'true_0': {"predicted_0": 15562, "predicte_1": 666}, 'true_1': {"predicted_0": 3333, "predicted_1": 1444}}
 # {'type': 'cm_matrix', 'dataset': 'test', 'true_0': {"predicted_0": 15562, "predicte_1": 650}, 'true_1': {"predicted_0": 2490, "predicted_1": 1420}}
 #
+
+import os
+import pandas as pd
+import gzip
+import json
+import pickle
+import numpy as np
+
+from sklearn.model_selection import GridSearchCV
+from sklearn.metrics import (
+    confusion_matrix,
+    balanced_accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+)
+from sklearn.compose import ColumnTransformer
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.pipeline import Pipeline
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.neural_network import MLPClassifier
+
+train_df = pd.read_csv("files/input/train_data.csv.zip", index_col=False)
+test_df = pd.read_csv("files/input/test_data.csv.zip", index_col=False)
+
+train_df.rename(columns={"default payment next month": "default"}, inplace=True)
+test_df.rename(columns={"default payment next month": "default"}, inplace=True)
+
+train_df.drop(columns="ID", inplace=True)
+test_df.drop(columns="ID", inplace=True)
+
+train_df = train_df[(train_df["EDUCATION"] != 0) & (train_df["MARRIAGE"] != 0)]
+test_df = test_df[(test_df["EDUCATION"] != 0) & (test_df["MARRIAGE"] != 0)]
+
+train_df["EDUCATION"] = train_df["EDUCATION"].apply(lambda x: 4 if x > 4 else x)
+test_df["EDUCATION"] = test_df["EDUCATION"].apply(lambda x: 4 if x > 4 else x)
+
+X_train = train_df.drop(columns="default")
+y_train = train_df["default"]
+X_test = test_df.drop(columns="default")
+y_test = test_df["default"]
+
+
+def build_pipeline():
+    cat_vars = ["SEX", "EDUCATION", "MARRIAGE"]
+    num_vars = [c for c in X_train.columns if c not in cat_vars]
+
+    transformer = ColumnTransformer(
+        transformers=[
+            ("cat", OneHotEncoder(), cat_vars),
+            ("scale", StandardScaler(), num_vars),
+        ]
+    )
+
+    pipe = Pipeline(
+        steps=[
+            ("prep", transformer),
+            ("kbest", SelectKBest(score_func=f_classif)),
+            ("pca", PCA()),
+            ("clf", MLPClassifier(max_iter=1000, random_state=17)),
+        ]
+    )
+    return pipe
+
+
+def optimize_model(pipe, X, y):
+    grid_params = {
+        "pca__n_components": [None],
+        "kbest__k": [20],
+        "clf__hidden_layer_sizes": [(50, 30, 40, 60)],
+        "clf__alpha": [0.26],
+        "clf__learning_rate_init": [0.001],
+    }
+
+    grid = GridSearchCV(
+        estimator=pipe,
+        param_grid=grid_params,
+        scoring="balanced_accuracy",
+        cv=10,
+        n_jobs=-1,
+        refit=True,
+    )
+
+    grid.fit(X, y)
+    return grid
+
+
+def store_model(model):
+    os.makedirs("files/models", exist_ok=True)
+    output_path = "files/models/model.pkl.gz"
+    with gzip.open(output_path, "wb") as file:
+        pickle.dump(model, file)
+
+
+def save_results(model, x_tr, y_tr, x_te, y_te):
+    os.makedirs("files/output", exist_ok=True)
+
+    pred_train = model.predict(x_tr)
+    pred_test = model.predict(x_te)
+
+    cm_train = confusion_matrix(y_tr, pred_train)
+    cm_test = confusion_matrix(y_te, pred_test)
+
+    output = [
+        {
+            "type": "metrics",
+            "dataset": "train",
+            "precision": precision_score(y_tr, pred_train, zero_division=0),
+            "balanced_accuracy": balanced_accuracy_score(y_tr, pred_train),
+            "recall": recall_score(y_tr, pred_train, zero_division=0),
+            "f1_score": f1_score(y_tr, pred_train, zero_division=0),
+        },
+        {
+            "type": "metrics",
+            "dataset": "test",
+            "precision": precision_score(y_te, pred_test, zero_division=0),
+            "balanced_accuracy": balanced_accuracy_score(y_te, pred_test),
+            "recall": recall_score(y_te, pred_test, zero_division=0),
+            "f1_score": f1_score(y_te, pred_test, zero_division=0),
+        },
+        {
+            "type": "cm_matrix",
+            "dataset": "train",
+            "true_0": {"predicted_0": int(cm_train[0][0]), "predicted_1": int(cm_train[0][1])},
+            "true_1": {"predicted_0": int(cm_train[1][0]), "predicted_1": int(cm_train[1][1])},
+        },
+        {
+            "type": "cm_matrix",
+            "dataset": "test",
+            "true_0": {"predicted_0": int(cm_test[0][0]), "predicted_1": int(cm_test[0][1])},
+            "true_1": {"predicted_0": int(cm_test[1][0]), "predicted_1": int(cm_test[1][1])},
+        },
+    ]
+
+    with open("files/output/metrics.json", "w", encoding="utf-8") as f:
+        for record in output:
+            f.write(json.dumps(record) + "\n")
+
+
+def main():
+    pipe = build_pipeline()
+    model = optimize_model(pipe, X_train, y_train)
+    store_model(model)
+    save_results(model, X_train, y_train, X_test, y_test)
+
+
+if __name__ == "__main__":
+    main()
